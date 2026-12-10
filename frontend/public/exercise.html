@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KineticCare Live AI Tracker</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.min.js" crossorigin="anonymous"></script>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+      body { background: #020617; color: #f8fafc; overflow: hidden; height: 100vh; display: flex; flex-direction: column; }
+      .stage { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; }
+      video, canvas { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+      .hud { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; z-index: 10; pointer-events: none; }
+      .pill { background: rgba(15, 23, 42, 0.82); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 10px; padding: 10px 16px; }
+      .banner { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 10; background: rgba(15, 23, 42, 0.88); border: 1px solid #38bdf8; border-radius: 999px; padding: 10px 22px; font-weight: 600; }
+      .error-box { z-index: 20; max-width: 440px; text-align: center; background: #0f172a; border: 1px solid #ef4444; border-radius: 12px; padding: 24px; }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <video id="webcam" playsinline muted></video>
+      <canvas id="glCanvas"></canvas>
+      <div class="hud">
+        <div class="pill"><div style="font-size:12px;color:#94a3b8">REPS</div><div id="repCount" style="font-size:28px;font-weight:700;color:#38bdf8">0</div></div>
+        <div class="pill"><div style="font-size:12px;color:#94a3b8">JOINT ANGLE</div><div id="angleVal" style="font-size:28px;font-weight:700">--°</div></div>
+        <div class="pill"><div style="font-size:12px;color:#94a3b8">PRIVACY</div><div style="font-size:13px;color:#4ade80;font-weight:600">100% On-Device AI</div></div>
+      </div>
+      <div id="banner" class="banner">Starting camera &amp; MediaPipe Pose...</div>
+      <div id="errBox" class="error-box" style="display:none">
+        <h3 style="color:#f87171;margin-bottom:8px">Camera Access Unavailable</h3>
+        <p id="errMsg" style="font-size:14px;color:#cbd5e1"></p>
+      </div>
+    </div>
+
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const exerciseId = params.get("exercise") || "bicep_curl";
+      const CONFIG = {
+        bicep_curl: { lm: [12, 14, 16], bent: 90, straight: 150, targetRom: 110 },
+        squat: { lm: [24, 26, 28], bent: 100, straight: 160, targetRom: 90 },
+        knee_extension: { lm: [24, 26, 28], bent: 105, straight: 165, targetRom: 80 },
+        shoulder_raise: { lm: [24, 12, 14], bent: 35, straight: 85, targetRom: 75 },
+        hip_abduction: { lm: [12, 24, 26], bent: 145, straight: 170, targetRom: 35 },
+        elbow_flexion: { lm: [11, 13, 15], bent: 90, straight: 150, targetRom: 110 },
+      };
+      const cfg = CONFIG[exerciseId] || CONFIG.bicep_curl;
+      const startTime = Date.now();
+      let phase = "idle", minAngle = 180, maxAngle = 0, repStart = null;
+      const reps = [];
+
+      function speak(text) {
+        if ("speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+        }
+      }
+
+      function jointAngle(a, b, c) {
+        const v1x = a.x - b.x, v1y = a.y - b.y, v2x = c.x - b.x, v2y = c.y - b.y;
+        const m1 = Math.hypot(v1x, v1y), m2 = Math.hypot(v2x, v2y);
+        if (!m1 || !m2) return 0;
+        const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (m1 * m2)));
+        return (Math.acos(cos) * 180) / Math.PI;
+      }
+
+      function scoreRep(rom, targetRom, durSec) {
+        const romPts = Math.min(1, Math.max(0, rom / targetRom)) * 70;
+        let speedPts = 30;
+        if (durSec < 1.2) speedPts = Math.max(0, (durSec / 1.2) * 30);
+        else if (durSec > 8.0) speedPts = Math.max(0, 30 - (durSec - 8.0) * 5);
+        return Math.round(Math.min(100, Math.max(0, romPts + speedPts)));
+      }
+
+      // Three.js WebGL ring overlay
+      const canvas = document.getElementById("glCanvas");
+      const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+      const scene = new THREE.Scene();
+      const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      cam.position.z = 2;
+      const rings = [0, 1, 2].map(() => {
+        const mesh = new THREE.Mesh(
+          new THREE.RingGeometry(0.032, 0.048, 32),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide })
+        );
+        scene.add(mesh);
+        return mesh;
+      });
+      function resize() { renderer.setSize(window.innerWidth, window.innerHeight); }
+      window.addEventListener("resize", resize);
+      resize();
+
+      function onPoseResults(results) {
+        if (!results.poseLandmarks) return;
+        const [iA, iB, iC] = cfg.lm;
+        const a = results.poseLandmarks[iA], b = results.poseLandmarks[iB], c = results.poseLandmarks[iC];
+        if (!a || !b || !c || a.visibility < 0.55 || b.visibility < 0.55 || c.visibility < 0.55) {
+          document.getElementById("banner").textContent = "Step into frame — joints must be clearly visible";
+          return;
+        }
+        [a, b, c].forEach((pt, idx) => {
+          rings[idx].position.set(pt.x * 2 - 1, -(pt.y * 2 - 1), 0);
+        });
+        renderer.render(scene, cam);
+
+        const angle = jointAngle(a, b, c);
+        document.getElementById("angleVal").textContent = `${Math.round(angle)}°`;
+        if (phase === "idle") {
+          maxAngle = Math.max(maxAngle, angle);
+          if (angle < cfg.bent) {
+            phase = "active"; minAngle = angle; repStart = Date.now();
+            document.getElementById("banner").textContent = "Good flexion — extend fully";
+          }
+        } else {
+          minAngle = Math.min(minAngle, angle);
+          maxAngle = Math.max(maxAngle, angle);
+          if (angle > cfg.straight) {
+            const rom = Math.max(0, Math.min(180, maxAngle - minAngle));
+            const dur = Math.max(0.1, (Date.now() - (repStart || Date.now())) / 1000);
+            const score = scoreRep(rom, cfg.targetRom, dur);
+            reps.push({ repNumber: reps.length + 1, romDegrees: Math.round(rom * 10) / 10, durationSec: Math.round(dur * 100) / 100, score });
+            document.getElementById("repCount").textContent = String(reps.length);
+            document.getElementById("banner").textContent = `Rep ${reps.length} scored ${score}/100`;
+            speak(String(reps.length));
+            phase = "idle"; minAngle = 180; maxAngle = angle;
+          } else {
+            document.getElementById("banner").textContent = "Keep going – full range";
+          }
+        }
+      }
+
+      // Same-origin postMessage bridge with React host
+      window.addEventListener("message", (event) => {
+        if (event.origin !== window.location.origin) return;
+        if (event.data?.type === "finish") {
+          if (reps.length === 0) {
+            window.parent.postMessage({ type: "session_result", error: "At least one completed repetition is required" }, window.location.origin);
+            return;
+          }
+          speak("Workout complete. Great work!");
+          const avgRom = Math.round((reps.reduce((s, r) => s + r.romDegrees, 0) / reps.length) * 10) / 10;
+          const avgScore = Math.round(reps.reduce((s, r) => s + r.score, 0) / reps.length);
+          window.parent.postMessage(
+            {
+              type: "session_result",
+              payload: {
+                exerciseId,
+                repsCompleted: reps.length,
+                averageRom: avgRom,
+                averageScore: avgScore,
+                durationSeconds: Math.max(1, Math.round((Date.now() - startTime) / 1000)),
+                repDetails: reps,
+              },
+            },
+            window.location.origin
+          );
+        }
+      });
+
+      async function initCamera() {
+        try {
+          const video = document.getElementById("webcam");
+          const pose = new Pose({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${f}` });
+          pose.setOptions({ modelComplexity: 1, smoothLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+          pose.onResults(onPoseResults);
+          const camera = new Camera(video, {
+            onFrame: async () => { await pose.send({ image: video }); },
+            width: 640,
+            height: 480,
+          });
+          await camera.start();
+          document.getElementById("banner").textContent = "Ready — begin your exercise";
+        } catch (err) {
+          document.getElementById("errBox").style.display = "block";
+          document.getElementById("errMsg").textContent =
+            "Please allow webcam access in your browser settings and reload. Video stays 100% on your device.";
+          document.getElementById("banner").style.display = "none";
+        }
+      }
+      initCamera();
+    </script>
+  </body>
+</html>
