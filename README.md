@@ -94,4 +94,4 @@ docker compose up --build
 ## Author
 
 **Daksh Sharma** — B.Tech Information Technology, J.C. Bose University of Science & Technology, YMCA  
-[GitHub](https://github.com/sdaksh-29) • [LinkedIn](https://www.linkedin.com/in/daksh-sharma-4b500924a/) • [Portfolio](https://portfolio-zeta-blush-16.vercel.app/)
+[GitHub](https://github.com/sdaksh-29) • [LinkedIn](https://www.linkedin.com/in/daksh-sharma-4b500924a/)
